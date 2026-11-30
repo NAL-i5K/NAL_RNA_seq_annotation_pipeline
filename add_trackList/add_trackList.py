@@ -1,21 +1,75 @@
-import subprocess
 import argparse
+import json
 import os
+import re
+import shutil
+import subprocess
 import sys
 from os import path
-import shutil
 from pathlib import Path
+
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from i5k_naming import (species_dir_type, parse_scientific_name, full_name,
                         resolve_species_dir, analyses_folder)
+
+# Track categories and wording per data type (change the category names here if you
+# prefer, e.g. 'RNA-Seq/Iso-Seq Mapped Reads' to keep everything under one heading)
+DATA_TYPES = {
+    'rnaseq': {
+        'name': 'RNA-Seq',
+        'aligner': 'Hisat2',
+        'bam_category': 'RNA-Seq/Mapped Reads',
+        'bigwig_category': 'RNA-Seq/Coverage Plots',
+        'bed_category': 'RNA-Seq/Splice junctions',
+    },
+    'isoseq': {
+        'name': 'Iso-Seq',
+        'aligner': 'minimap2',
+        'bam_category': 'Iso-Seq/Mapped Reads',
+        'bigwig_category': 'Iso-Seq/Coverage Plots',
+        'bed_category': 'Iso-Seq/Splice junctions',
+    },
+}
+# SRA/ENA/DDBJ run accessions get links; local sample names are shown as plain text
+SRA_RUN_RE = re.compile(r'^[SED]RR\d+$')
+ANALYSIS_METHOD = 'https://github.com/NAL-i5K/NAL_RNA_seq_annotation_pipeline/'
+PUBLICATION_STATUS = 'Analysis: NA; Source data: see individual SRA accessions'
+BAM_LEGEND = ('Dark red alignments: Mapped portion of read aligned to forward strand<br>'
+              'Light red alignments: Spliced portion of read aligned to forward strand<br>'
+              'Dark blue alignments: Mapped portion of read aligned to reverse strand<br>'
+              'Light blue alignments: Spliced portion of read aligned to reverse strand<br>'
+              'Red marking - deletion in the read relative to the reference<br>'
+              'Green marking - insertion in the read relative to the reference<br>'
+              'Yellow marking  - mismatch (hover over the mismatch to see what the snp is)')
+
+
+def detect_data_type(bam_name, requested):
+    """'rnaseq' or 'isoseq': from --data_type, else from the pipeline's file name."""
+    if requested != 'auto':
+        return requested, 'from --data_type'
+    lower = bam_name.lower()
+    if 'iso-seq-alignments' in lower:
+        return 'isoseq', 'file name contains Iso-seq-alignments'
+    if 'rna-seq-alignments' in lower:
+        return 'rnaseq', 'file name contains RNA-Seq-alignments'
+    print('WARNING: cannot tell RNA-Seq from Iso-Seq from "{}" (e.g. a -R run); assuming RNA-Seq. '
+          'Use --data_type isoseq if this is Iso-Seq data.'.format(bam_name))
+    return 'rnaseq', 'default'
+
+
+def run(cmd):
+    """Run a JBrowse script and stop if it fails (Popen.communicate() ignored failures)."""
+    subprocess.run(cmd, check=True)
+
+
 parser = argparse.ArgumentParser()
 parser.add_argument("-op", "--output_path", required=True,
                     help="species data root, e.g. /app/data/other_species", type=str)
 parser.add_argument("-j", "--jbrowse_path", help="path of jbrowse container on Scinet", type=str)
-parser.add_argument("-bam", "--input_bam", help="bam file name", type=str)
-parser.add_argument("-bigwig", "--input_bigwig", help="bigwig file name", type=str)
-parser.add_argument("-csi", "--input_csi", help="indexed bam file name, csi format", type=str)
-parser.add_argument("-bed", "--input_bed", help="indexed bed file name", type=str)
+parser.add_argument("-bam", "--input_bam", required=True, help="bam file name", type=str)
+parser.add_argument("-bigwig", "--input_bigwig", required=True, help="bigwig file name", type=str)
+parser.add_argument("-csi", "--input_csi", required=True, help="indexed bam file name, csi format", type=str)
+parser.add_argument("-bed", "--input_bed", required=True, help="junction bed file name", type=str)
 parser.add_argument("-track", "--input_track", help="trackList.json file path", type=str)
 parser.add_argument("-s", "--Source", required=True, help="Source.txt file name", type=str)
 parser.add_argument("--species_dir", "-g", "--gggsss", dest="species_dir", type=species_dir_type,
@@ -25,12 +79,20 @@ parser.add_argument("--species_dir", "-g", "--gggsss", dest="species_dir", type=
 parser.add_argument("--prefix", type=species_dir_type, default=None,
                     help="file name prefix used by the pipeline (default: Genus_species[_subspecies]). "
                          "Use the same value given to the pipeline's --prefix.")
+parser.add_argument("--data_type", choices=('auto', 'rnaseq', 'isoseq'), default='auto',
+                    help="RNA-Seq or Iso-Seq tracks (default: detect from the file name; "
+                         "set it for runs made with -R/--Run_prefix)")
+parser.add_argument("--use_xs", action="store_true",
+                    help="colour alignments by transcript strand from the XS tag (JBrowse useXS)")
 parser.add_argument("--overwrite", action="store_true",
                     help="overwrite files that already exist in the analyses folder")
 parser.add_argument("--dry_run", action="store_true",
                     help="print the resolved paths and exit without copying or editing anything")
 args = parser.parse_args()
-#get info from Source.txt
+if not args.dry_run and not (args.jbrowse_path and args.input_track):
+    parser.error('-j/--jbrowse_path and -track/--input_track are required unless --dry_run is given')
+
+# get info from Source.txt
 with open(args.Source) as f:
     scientific_name = f.readline().rstrip('\n')
     assembly_name = f.readline().rstrip('\n')
@@ -40,28 +102,41 @@ print('Scientific name: {}'.format(scientific_name))
 print('Assembly name: {}'.format(assembly_name))
 print('Annotation files generated date: {}'.format(date))
 print('Source: {}'.format(Submission))
-#species directory: legacy gggsss if it already exists, otherwise full name
+
+# species directory: legacy gggsss if it already exists, otherwise full name
 species_dir, reason = resolve_species_dir(args.output_path, scientific_name, args.species_dir)
 folder_name = analyses_folder(species_dir)
 species_root = path.join(args.output_path, species_dir, assembly_name)
 new_dir_path = path.join(species_root, 'scaffold', 'analyses', folder_name)
 print('Species directory: {} ({})'.format(species_dir, reason))
 print('Analyses folder:   {}'.format(new_dir_path))
-#warn if the input files were named with a different prefix
+
 bam = os.path.basename(args.input_bam)
-prefix = args.prefix or full_name(parse_scientific_name(scientific_name))
-if not bam.startswith(prefix + '_'):
-    print('WARNING: bam file "{}" does not start with "{}_"; check that --prefix matches the pipeline run'.format(bam, prefix))
-if args.dry_run:
-    print('Dry run: nothing copied, trackList.json not modified.')
-    raise SystemExit(0)
-#create the analyses folder (shared by all RNA-seq datasets for this assembly)
-os.makedirs(new_dir_path, exist_ok=True)
-#cp files to the analyses folder, refusing to overwrite unless asked
-print('copy RNA-annotation output files to scaffold/analyses folder ...')
 bigwig = os.path.basename(args.input_bigwig)
 csi = os.path.basename(args.input_csi)
 bed = os.path.basename(args.input_bed)
+label = os.path.splitext(bam)[0]
+
+data_type, type_reason = detect_data_type(bam, args.data_type)
+dt = DATA_TYPES[data_type]
+print('Data type:         {} ({})'.format(dt['name'], type_reason))
+print('Track labels:      {}, {}_coverage, {}_junctions'.format(label, label, label))
+print('Categories:        {} | {} | {}'.format(dt['bam_category'], dt['bigwig_category'], dt['bed_category']))
+
+# warn if the input files were named with a different prefix
+prefix = args.prefix or full_name(parse_scientific_name(scientific_name))
+if not bam.startswith(prefix + '_'):
+    print('WARNING: bam file "{}" does not start with "{}_"; check that --prefix matches the pipeline run'.format(bam, prefix))
+
+if args.dry_run:
+    print('Dry run: nothing copied, trackList.json not modified.')
+    raise SystemExit(0)
+
+# create the analyses folder (shared by all RNA-Seq and Iso-Seq datasets for this assembly)
+os.makedirs(new_dir_path, exist_ok=True)
+
+# cp files to the analyses folder, refusing to overwrite unless asked
+print('copy annotation output files to scaffold/analyses folder ...')
 copies = [(args.input_bam, bam), (args.input_bigwig, bigwig),
           (args.input_csi, csi), (args.input_bed, bed)]
 existing = [name for _, name in copies if path.exists(path.join(new_dir_path, name))]
@@ -70,26 +145,62 @@ if existing and not args.overwrite:
         new_dir_path, '\n  '.join(existing)))
 for src, name in copies:
     shutil.copyfile(src, path.join(new_dir_path, name))
-#backup trackList in apollo directory
+
+# backup trackList in apollo directory
 shutil.copyfile(args.input_track, args.input_track + '.bak')
-#add bam to trackList
+
+# metadata shared by all three tracks
+data_source = ','.join(
+    "<a href='https://www.ncbi.nlm.nih.gov/sra/?term={0}'>{0}</a>".format(r) if SRA_RUN_RE.match(r) else r
+    for r in Submission)
+
+
+def track_metadata(legend):
+    return {"Analysis provider": "i5k Workspace@NAL",
+            "Analysis method": ANALYSIS_METHOD,
+            "Data source": data_source,
+            "Publication status": PUBLICATION_STATUS,
+            "Track legend": legend}
+
+
+# add bam to trackList
 print('add bam to trackList ...')
-label = os.path.splitext(bam)[0]
-data_source_runs = []
-for run in Submission:
-    data_source_runs.append("<a href='https://www.ncbi.nlm.nih.gov/sra/?term=" + run + "'>" + run + "</a>")
-csi_path = path.join('analyses', folder_name, csi)
-metadata = '{"csiUrlTemplate":"' + csi_path + '", "unsafePopup": true, "metadata":{"Analysis provider": "i5k Workspace@NAL",\n"Analysis method": "https://github.com/NAL-i5K/NAL_RNA_seq_annotation_pipeline/",\n"Data source":"' + ','.join(data_source_runs) + '",\n"Publication status":"Analysis: NA; Source data: see individual SRA accessions",\n"Track legend":"Dark red alignments: Mapped portion of read aligned to forward strand<br>Light red alignments: Spliced portion of read aligned to forward strand<br>Dark blue alignments: Mapped portion of read aligned to reverse strand<br>Light blue alignments: Spliced portion of read aligned to reverse strand<br>Red marking - deletion in the read relative to the reference<br>Green marking - insertion in the read relative to the reference<br>Yellow marking  - mismatch (hover over the mismatch to see what the snp is)"}, "type": "WebApollo\/View\/Track\/DraggableAlignments" }'
-proc_bam = subprocess.Popen(['singularity', 'exec', args.jbrowse_path, 'add-bam-track.pl', '-i', args.input_track, '-o', args.input_track, '--bam_url', path.join('analyses', folder_name, bam), '--label', label, '--category', 'RNA-Seq/Mapped Reads', '--config', metadata])
-proc_bam.communicate()
-#add bigwig to trackList
+bam_config = {"csiUrlTemplate": path.join('analyses', folder_name, csi),
+              "unsafePopup": True,
+              "metadata": track_metadata(BAM_LEGEND),
+              "type": "WebApollo/View/Track/DraggableAlignments"}
+if data_type == 'isoseq':
+    bam_config["cacheMismatches"] = True      # JBrowse speed-up for long-read tracks
+if args.use_xs:
+    bam_config["useXS"] = True
+run(['singularity', 'exec', args.jbrowse_path, 'add-bam-track.pl',
+     '-i', args.input_track, '-o', args.input_track,
+     '--bam_url', path.join('analyses', folder_name, bam),
+     '--label', label, '--category', dt['bam_category'],
+     '--config', json.dumps(bam_config)])
+
+# add bigwig to trackList
 print('add bigwig to trackList ...')
-metadata = '{"unsafePopup": true, "metadata":{"Analysis provider": "i5k Workspace@NAL",\n"Analysis method": "https://github.com/NAL-i5K/NAL_RNA_seq_annotation_pipeline/",\n"Data source":"' + ','.join(data_source_runs) + '",\n"Publication status":"Analysis: NA; Source data: see individual SRA accessions",\n"Track legend":"This track represents an X-Y plot of RNA-Seq coverage."} }'
-proc_bw = subprocess.Popen(['singularity', 'exec', args.jbrowse_path, 'add-bw-track.pl', '-i', args.input_track, '-o', args.input_track, '--bw_url', path.join('analyses', folder_name, bigwig), '--label', label + '_coverage', '--plot', '--category', 'RNA-Seq/Coverage Plots', '--pos_color', "#00BFFF", '--config', metadata])
-proc_bw.communicate()
-#add junction reads to trackList
-print('add junction reads  to trackList ...')
-metadata = '{"unsafePopup": true, "metadata": {"Analysis provider": "i5k Workspace@NAL",\n"Analysis method": "https://github.com/NAL-i5K/NAL_RNA_seq_annotation_pipeline/",\n"Data source":"' + ','.join(data_source_runs) + '",\n"Publication status":"Analysis: NA; Source data: see individual SRA accessions",\n"Track legend":"Junction reads generated by Hisat2 aligner and regtools. The number of alignments supporting the junction read is listed in blue."}, "category":"RNA-Seq/Splice junctions" }'
-description = '{ "description": "score" }'
-proc_junc = subprocess.Popen(['singularity', 'exec', args.jbrowse_path, 'flatfile-to-json.pl', '--bed', path.join(new_dir_path, bed), '--trackLabel', label + '_junctions', '--config', metadata, '--out', path.join(species_root, 'jbrowse/data'), '--clientConfig', description])
-proc_junc.communicate()
+bw_config = {"unsafePopup": True,
+             "metadata": track_metadata(
+                 'This track represents an X-Y plot of {} coverage.'.format(dt['name']))}
+run(['singularity', 'exec', args.jbrowse_path, 'add-bw-track.pl',
+     '-i', args.input_track, '-o', args.input_track,
+     '--bw_url', path.join('analyses', folder_name, bigwig),
+     '--label', label + '_coverage', '--plot', '--category', dt['bigwig_category'],
+     '--pos_color', "#00BFFF", '--config', json.dumps(bw_config)])
+
+# add junction reads to trackList
+print('add junction reads to trackList ...')
+junc_config = {"unsafePopup": True,
+               "metadata": track_metadata(
+                   'Junction reads generated by {} aligner and regtools. The number of alignments '
+                   'supporting the junction read is listed in blue.'.format(dt['aligner'])),
+               "category": dt['bed_category']}
+run(['singularity', 'exec', args.jbrowse_path, 'flatfile-to-json.pl',
+     '--bed', path.join(new_dir_path, bed),
+     '--trackLabel', label + '_junctions',
+     '--config', json.dumps(junc_config),
+     '--out', path.join(species_root, 'jbrowse/data'),
+     '--clientConfig', json.dumps({"description": "score"})])
+print('Finished loading {} tracks for {}'.format(dt['name'], label))
