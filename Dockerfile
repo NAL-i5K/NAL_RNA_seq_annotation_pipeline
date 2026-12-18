@@ -1,7 +1,7 @@
 # Pin an LTS release instead of "latest" so rebuilds are reproducible
 FROM ubuntu:24.04
 ENV PIP_DISABLE_PIP_VERSION_CHECK=1
-ARG RELEASE_VERSION=2026.11.30
+ARG RELEASE_VERSION=2026.12.18
 LABEL org.opencontainers.image.title="NAL RNA-Seq Annotation Pipeline" \
       org.opencontainers.image.version="${RELEASE_VERSION}" \
       org.opencontainers.image.source="https://github.com/NAL-i5K/NAL_RNA_seq_annotation_pipeline"
@@ -10,7 +10,7 @@ ARG SAMTOOLS_VERSION=1.24
 ARG SRATOOLKIT_VERSION=3.4.1
 
 # System packages in one layer; apt cache cleaned to reduce image size
-# (unzip added: FastQC and Trimmomatic are zip archives, and Ubuntu's base image has no unzip)
+# (unzip: FastQC and Trimmomatic are zip archives, and the Ubuntu base image has no unzip)
 RUN apt-get update && apt-get install -y \
       ca-certificates \
       rsync \
@@ -52,11 +52,11 @@ RUN python3 -m venv ${VIRTUAL_ENV}
 ENV PATH="${VIRTUAL_ENV}/bin:${PATH}"
 RUN pip install --no-cache-dir --upgrade pip setuptools wheel \
  && pip install --no-cache-dir pysam
-# pysam must still provide the deprecated names the script uses
+# pysam must still provide the deprecated names bam_to_bigwig.py uses
 RUN python3 -c "import pysam; pysam.Samfile; pysam.index; print('pysam', pysam.__version__)"
 
 # ---------------------------------------------------------------------------
-# Long-read (Iso-Seq) tools: minimap2 + PacBio lima / isoseq / ccs from bioconda
+# Long-read (Iso-Seq) tools: minimap2 + PacBio lima / isoseq / ccs from Bioconda
 # Installed into their own environment so nothing in it can shadow the
 # pipeline's samtools, Java or Python. Only the needed binaries are linked
 # into /usr/local/bin.
@@ -78,12 +78,13 @@ RUN wget -qO- https://micro.mamba.pm/api/micromamba/linux-64/latest \
       "$(pin lima     "${LIMA_VERSION}")" \
       "$(pin pbccs    "${PBCCS_VERSION}")" \
  && micromamba clean --all --yes \
- && micromamba list -p /opt/longread | grep -E '^ *(minimap2|isoseq|lima|pbccs) ' \
- && for t in minimap2 lima ccs isoseq isoseq3; do \
+ && micromamba list -p /opt/longread | grep -E '^ *(minimap2|k8|isoseq|lima|pbccs) ' \
+ && for t in minimap2 paftools.js k8 lima ccs isoseq isoseq3; do \
       if [ -e /opt/longread/bin/$t ]; then ln -sf /opt/longread/bin/$t /usr/local/bin/$t; fi; \
     done
 # Fail the build if any long-read tool is missing or won't start
 RUN minimap2 --version \
+ && { command -v paftools.js >/dev/null || echo "WARNING: paftools.js not installed (needed only for GTF/GFF -> BED conversion)"; } \
  && lima --version | head -1 \
  && ccs --version | head -1 \
  && { isoseq --version 2>/dev/null || isoseq3 --version; } | head -1
@@ -128,9 +129,8 @@ RUN git clone --depth 1 --branch ${REGTOOLS_VERSION} https://github.com/griffith
 RUN git clone https://github.com/NAL-i5K/bam_to_bigwig.git \
  && cd bam_to_bigwig && git checkout 715778648040763912e7fe048a8957d77cb6a1ff
 
-# Dependency check for bam_to_bigwig.py -- moved here so it runs after the clone
-# and after RNANNOT_LIB is set. Running it with no args imports it and runs its
-# dependency check; fail the build if anything is missing.
+# Dependency check for bam_to_bigwig.py: runs after the clone and after RNANNOT_LIB
+# is set. With no args it imports the script and runs its dependency check.
 RUN test -f ${RNANNOT_LIB}/bam_to_bigwig/bam_to_bigwig.py \
  && out="$(python3 ${RNANNOT_LIB}/bam_to_bigwig/bam_to_bigwig.py 2>&1)"; \
     echo "$out" | tail -5; \
@@ -139,6 +139,17 @@ RUN test -f ${RNANNOT_LIB}/bam_to_bigwig/bam_to_bigwig.py \
 COPY . /opt/RNA_repo/
 WORKDIR /opt/RNA_repo
 RUN pip install --no-cache-dir -e .
+
+# Bundled Iso-Seq primer sets: present, and every header ends in 5p or 3p
+RUN python3 -c "from rnannot.utils import list_isoseq_primer_sets as l; s = l(); print('Primer sets:', s); assert s" \
+ && for f in /opt/RNA_repo/rnannot/data/isoseq_primers/*.fasta; do \
+      bad=$(grep '^>' "$f" | grep -v -E '(5p|3p)$' || true); \
+      if [ -n "$bad" ]; then echo "Bad primer names in $f: $bad"; exit 1; fi; \
+    done
+
+# Pipeline imports and starts
+RUN RNAseq_annotate.py --help > /dev/null \
+ && python3 -c "import rnannot.RNAseq_annotate as r; assert hasattr(r, 'run_isoseq_sample')"
 
 # Output folder for bind-mounting
 RUN mkdir -p /opt/output

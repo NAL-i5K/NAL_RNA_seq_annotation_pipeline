@@ -12,8 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from i5k_naming import (species_dir_type, parse_scientific_name, full_name,
                         resolve_species_dir, analyses_folder)
 
-# Track categories and wording per data type (change the category names here if you
-# prefer, e.g. 'RNA-Seq/Iso-Seq Mapped Reads' to keep everything under one heading)
+# Track categories and wording per data type
 DATA_TYPES = {
     'rnaseq': {
         'name': 'RNA-Seq',
@@ -21,6 +20,7 @@ DATA_TYPES = {
         'bam_category': 'RNA-Seq/Mapped Reads',
         'bigwig_category': 'RNA-Seq/Coverage Plots',
         'bed_category': 'RNA-Seq/Splice junctions',
+        'source_label': None,                 # Data source = run links only (unchanged)
     },
     'isoseq': {
         'name': 'Iso-Seq',
@@ -28,12 +28,14 @@ DATA_TYPES = {
         'bam_category': 'Iso-Seq/Mapped Reads',
         'bigwig_category': 'Iso-Seq/Coverage Plots',
         'bed_category': 'Iso-Seq/Splice junctions',
+        'source_label': 'PacBio Iso-Seq',     # shown before the run/sample list
     },
 }
 # SRA/ENA/DDBJ run accessions get links; local sample names are shown as plain text
 SRA_RUN_RE = re.compile(r'^[SED]RR\d+$')
 ANALYSIS_METHOD = 'https://github.com/NAL-i5K/NAL_RNA_seq_annotation_pipeline/'
-PUBLICATION_STATUS = 'Analysis: NA; Source data: see individual SRA accessions'
+SRA_PUBLICATION_STATUS = 'Analysis: NA; Source data: see individual SRA accessions'
+LOCAL_PUBLICATION_STATUS = 'Analysis: NA; Source data: NA'
 BAM_LEGEND = ('Dark red alignments: Mapped portion of read aligned to forward strand<br>'
               'Light red alignments: Spliced portion of read aligned to forward strand<br>'
               'Dark blue alignments: Mapped portion of read aligned to reverse strand<br>'
@@ -57,8 +59,27 @@ def detect_data_type(bam_name, requested):
     return 'rnaseq', 'default'
 
 
+def default_data_source(runs, dt):
+    """Run links (SRA accessions) or plain sample names, with an optional data-type label."""
+    items = ["<a href='https://www.ncbi.nlm.nih.gov/sra/?term={0}'>{0}</a>".format(r)
+             if SRA_RUN_RE.match(r) else r for r in runs]
+    text = ','.join(items)
+    if dt['source_label']:
+        text = '{}: {}'.format(dt['source_label'], text) if text else dt['source_label']
+    return text
+
+
+def default_publication_status(runs, data_type):
+    """RNA-Seq keeps the original wording; Iso-Seq only points to SRA if all runs are accessions."""
+    if data_type == 'rnaseq':
+        return SRA_PUBLICATION_STATUS
+    if runs and all(SRA_RUN_RE.match(r) for r in runs):
+        return SRA_PUBLICATION_STATUS
+    return LOCAL_PUBLICATION_STATUS
+
+
 def run(cmd):
-    """Run a JBrowse script and stop if it fails (Popen.communicate() ignored failures)."""
+    """Run a JBrowse script and stop if it fails."""
     subprocess.run(cmd, check=True)
 
 
@@ -81,13 +102,18 @@ parser.add_argument("--prefix", type=species_dir_type, default=None,
                          "Use the same value given to the pipeline's --prefix.")
 parser.add_argument("--data_type", choices=('auto', 'rnaseq', 'isoseq'), default='auto',
                     help="RNA-Seq or Iso-Seq tracks (default: detect from the file name; "
-                         "set it for runs made with -R/--Run_prefix)")
+                         "set it for runs made with -R/--Run_prefix or renamed files)")
+parser.add_argument("--data_source", default=None, metavar='TEXT',
+                    help="text for the tracks' 'Data source' field, replacing the default built "
+                         "from Source.txt. HTML links are allowed")
+parser.add_argument("--publication_status", default=None, metavar='TEXT',
+                    help="text for the tracks' 'Publication status' field")
 parser.add_argument("--use_xs", action="store_true",
                     help="colour alignments by transcript strand from the XS tag (JBrowse useXS)")
 parser.add_argument("--overwrite", action="store_true",
                     help="overwrite files that already exist in the analyses folder")
 parser.add_argument("--dry_run", action="store_true",
-                    help="print the resolved paths and exit without copying or editing anything")
+                    help="print the resolved paths and metadata and exit without copying or editing anything")
 args = parser.parse_args()
 if not args.dry_run and not (args.jbrowse_path and args.input_track):
     parser.error('-j/--jbrowse_path and -track/--input_track are required unless --dry_run is given')
@@ -119,9 +145,14 @@ label = os.path.splitext(bam)[0]
 
 data_type, type_reason = detect_data_type(bam, args.data_type)
 dt = DATA_TYPES[data_type]
-print('Data type:         {} ({})'.format(dt['name'], type_reason))
-print('Track labels:      {}, {}_coverage, {}_junctions'.format(label, label, label))
-print('Categories:        {} | {} | {}'.format(dt['bam_category'], dt['bigwig_category'], dt['bed_category']))
+data_source = args.data_source if args.data_source is not None else default_data_source(Submission, dt)
+publication_status = (args.publication_status if args.publication_status is not None
+                      else default_publication_status(Submission, data_type))
+print('Data type:          {} ({})'.format(dt['name'], type_reason))
+print('Track labels:       {}, {}_coverage, {}_junctions'.format(label, label, label))
+print('Categories:         {} | {} | {}'.format(dt['bam_category'], dt['bigwig_category'], dt['bed_category']))
+print('Data source:        {}'.format(data_source))
+print('Publication status: {}'.format(publication_status))
 
 # warn if the input files were named with a different prefix
 prefix = args.prefix or full_name(parse_scientific_name(scientific_name))
@@ -149,17 +180,12 @@ for src, name in copies:
 # backup trackList in apollo directory
 shutil.copyfile(args.input_track, args.input_track + '.bak')
 
-# metadata shared by all three tracks
-data_source = ','.join(
-    "<a href='https://www.ncbi.nlm.nih.gov/sra/?term={0}'>{0}</a>".format(r) if SRA_RUN_RE.match(r) else r
-    for r in Submission)
-
 
 def track_metadata(legend):
     return {"Analysis provider": "i5k Workspace@NAL",
             "Analysis method": ANALYSIS_METHOD,
             "Data source": data_source,
-            "Publication status": PUBLICATION_STATUS,
+            "Publication status": publication_status,
             "Track legend": legend}
 
 

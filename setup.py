@@ -2,14 +2,13 @@ from setuptools import setup, find_packages
 
 setup(
     name='rnannot',
-    version='2026.11.30',            # keep in sync with RELEASE_VERSION in the Dockerfile
+    version='2026.12.18',            # keep in sync with RELEASE_VERSION in the Dockerfile
     python_requires='>=3.10',
     install_requires=['pysam'],      # add 'six' back only if the scripts import it
     packages=find_packages(include=['rnannot', 'rnannot.*'],
                            exclude=['rnannot.lib', 'rnannot.lib.*']),
     scripts=['rnannot/RNAseq_annotate.py', 'rnannot/download_sra_metadata.py'],
-    package_data={'rnannot': ['data/isoseq_primers/*.fasta',
-                              'data/isoseq_primers/README.md']},
+    package_data={'rnannot': ['data/isoseq_primers/*.fasta']},
     author='Amanda Cooksey',
     author_email='amanda.cooksey@usda.gov',
     license='Public Domain',
